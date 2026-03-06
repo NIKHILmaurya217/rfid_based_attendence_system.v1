@@ -111,30 +111,93 @@ static const KnownNetwork KNOWN_NETWORKS[] = {
 
 ## ☁️ Google Apps Script Setup
 
-1. Open [Google Sheets](https://sheets.google.com) and create a new spreadsheet with two sheets:
-   - `Attendance` — daily entry/exit log
-   - `Students` — student registry with UID, name, roll, class, phone, fee columns
+### Step 1 — Create the Google Sheet
 
-2. Go to **Extensions → Apps Script** and paste your Apps Script backend code.
+1. Open [Google Sheets](https://sheets.google.com) and create a new spreadsheet
+2. Note the **Spreadsheet ID** from the URL: `https://docs.google.com/spreadsheets/d/YOUR_ID_HERE/edit`
+3. Paste it into `Code.gs`:
+```js
+const SPREADSHEET_ID = 'YOUR_SPREADSHEET_ID';
+```
 
-3. Deploy as a **Web App**:
-   - Execute as: **Me**
-   - Who has access: **Anyone**
+### Step 2 — Configure the Apps Script
 
-4. Copy the deployment URL and paste it into `SCRIPT_URL` in the firmware.
+Open **Extensions → Apps Script** and set these constants at the top of `Code.gs`:
 
-### Expected Apps Script Actions (query parameters)
+```js
+const SPREADSHEET_ID = 'YOUR_SPREADSHEET_ID';   // from your Sheet URL
+const TIMEZONE      = 'Asia/Kolkata';            // change to your timezone
+const REPORT_EMAIL  = 'your-email@gmail.com';    // daily PDF report recipient
+const SEND_TIME_HOUR = 23;                       // hour to send daily report (24h)
 
-| Parameter | Description |
+// Fee months — extend as needed
+const FEE_MONTHS = [
+  'Jan 2026', 'Feb 2026', 'Mar 2026', ...
+];
+```
+
+### Step 3 — Run One-Time Setup
+
+In the Apps Script editor, run these functions **once** in order:
+
+| Function | What it does |
 |---|---|
-| `?uid=XXXX` | Mark attendance (entry or exit) |
-| `?uid=XXXX&mode=enroll` | Enroll a new card |
-| `?action=dashboard` | Fetch today's stats for web dashboard |
-| `?action=students` | Fetch all registered students |
-| `?action=fees` | Fetch fee data for all students |
-| `?action=markfee` | Record a fee payment |
-| `?action=search&q=...` | Search students by name, roll, UID |
-| `?action=uploadphoto` | Upload student photo to Google Drive |
+| `setupSheets()` | Creates `Students` and `Student Fees` sheets with headers |
+| `setupFeeSheet()` | Builds the fee tracking sheet and syncs students |
+| `setupDailyTrigger()` | Sets up the 11 PM daily email report trigger |
+| `addPhotoColumn()` | Adds the Photo column (col G) to the Students sheet |
+| `authorizeDrive()` | Grants full Google Drive access for photo uploads |
+
+### Step 4 — Deploy as Web App
+
+1. Click **Deploy → New deployment**
+2. Select type: **Web App**
+3. Set **Execute as**: Me
+4. Set **Who has access**: Anyone
+5. Click **Deploy** and copy the Web App URL
+6. Paste the URL into the firmware:
+```cpp
+static const char SCRIPT_URL[] = "YOUR_APPS_SCRIPT_URL";
+```
+
+### Sheet Structure
+
+The system auto-creates and manages these sheets:
+
+| Sheet | Purpose |
+|---|---|
+| `Students` | Master registry — UID, Roll, Name, Class, Phone, Enrolled On, Photo |
+| `Student Fees` | Monthly fee tracking — one row per student, one column per month |
+| `dd-MMM-yyyy` | Daily attendance sheet (auto-created each day, e.g. `06-Mar-2026`) |
+
+### API Endpoints Reference
+
+All endpoints are called via HTTP GET to your Web App URL:
+
+| Endpoint | Description |
+|---|---|
+| `?uid=XXXX` | Attendance scan — auto detects Entry / Exit / Re-entry |
+| `?uid=XXXX&mode=enroll` | Enroll a new RFID card |
+| `?action=dashboard` | Live stats: today's visitors, inside count, fee summary, recent activity |
+| `?action=students` | Full student list with current month fee status and photo URLs |
+| `?action=fees` | Complete fee sheet — all students × all months |
+| `?action=markfee&roll=101&month=Mar 2026&status=PAID&receipt=REC001&amount=500` | Record a fee payment |
+| `?action=feestatus&roll=101` | Fee history for one student |
+| `?action=search&q=John` | Search by name, roll, UID, class, or phone |
+| `?action=uploadphoto` | Upload student photo to Google Drive (POST) |
+
+### Fee Status Values
+
+| Value | Meaning |
+|---|---|
+| `PENDING` | Fee not yet paid |
+| `PAID` | Paid (no receipt) |
+| `PAID:REC001` | Paid with receipt number |
+| `PARTIAL:250` | Partial payment of ₹250 |
+
+### Daily Email Report
+
+At `SEND_TIME_HOUR` (default 11 PM), the system automatically emails a PDF of the day's attendance sheet to `REPORT_EMAIL` and optionally `REPORT_EMAIL2`. Set up the trigger by running `setupDailyTrigger()` once.
 
 ---
 
@@ -195,18 +258,22 @@ Connect via any serial terminal at **115200 baud**:
 ```
 Card Scanned
      │
-     ├─ Admin Card? ──► Toggle Enroll Mode
+     ├─ Admin Card? ──► Toggle Enroll Mode (30s window)
      │
      ├─ Enroll Mode ON?
-     │       └─ Send uid&mode=enroll → Google Sheets
+     │       └─ POST uid&mode=enroll → Apps Script
+     │               ├─ New card  → Added to Students sheet + Fee sheet
+     │               └─ Known card → "Already registered"
      │
      └─ Attendance Mode
-             ├─ WiFi OK? ──► HTTP GET → Google Sheets
+             ├─ WiFi OK? ──► HTTP GET → Apps Script → Google Sheets
              │                   └─ Parse JSON response
-             │                       ├─ Entry logged
-             │                       └─ Exit + duration logged
-             └─ Offline ──► Save to SPIFFS
-                                 └─ Auto-sync when WiFi returns
+             │                       ├─ No row today    → Entry logged (green)
+             │                       ├─ Row, no exit    → Exit logged + duration (blue)
+             │                       ├─ Row, re-entered → Exit logged (blue)
+             │                       └─ Row, has exit   → Re-entry logged (yellow)
+             └─ Offline ──► Save UID + timestamp to SPIFFS (/q.txt)
+                                 └─ Auto-sync all queued records on WiFi reconnect
 ```
 
 ---
@@ -219,10 +286,12 @@ When WiFi is unavailable, scans are saved locally to SPIFFS (`/q.txt`) with a ti
 
 ## 🔐 Security Notes
 
-- Change `DASH_PASS` and `SERIAL_TOKEN` to strong, unique values
-- Do not expose the ESP32's web dashboard to the public internet without additional security
-- Restrict your Apps Script to known UIDs if your environment is sensitive
-- The admin card UID should be kept secret — treat it like a physical key
+- Change `DASH_PASS` and `SERIAL_TOKEN` to strong, unique values before deploying
+- The admin RFID card UID should be kept secret — treat it like a physical master key
+- Do not expose the ESP32 web dashboard to the public internet without additional security
+- The Apps Script Web App URL is effectively a public API — anyone with the URL can query it; keep it private
+- **Student photos are stored in Google Drive with "Anyone with link" visibility** — this is required for the dashboard to display them, but be aware photos are accessible to anyone who obtains a file link. Inform students accordingly before deploying in production
+- Restrict `REPORT_EMAIL` to a monitored inbox; the daily PDF contains student attendance data
 
 ---
 
@@ -230,10 +299,20 @@ When WiFi is unavailable, scans are saved locally to SPIFFS (`/q.txt`) with a ti
 
 ```
 rfid-library-attendance/
-├── rfid_attendance.ino       # Main firmware
+├── rfid_attendance.ino       # ESP32 firmware — RFID, WiFi, OLED, web dashboard
 ├── README.md                 # This file
 └── apps-script/
-    └── Code.gs               # Google Apps Script backend (add separately)
+    └── Code.gs               # Google Apps Script backend
+                              #   ├── doGet / doPost entry points
+                              #   ├── handleScan — entry / exit / re-entry logic
+                              #   ├── handleEnroll — new card registration
+                              #   ├── getDashboardStats — live stats API
+                              #   ├── getStudentList — student cards API
+                              #   ├── getFeeSheet / markFee — fee management API
+                              #   ├── searchStudent — global search API
+                              #   ├── uploadStudentPhoto — Google Drive photo upload
+                              #   ├── emailDailyReport — automated PDF email
+                              #   └── setupSheets / setupFeeSheet — one-time setup
 ```
 
 ---
